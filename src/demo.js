@@ -83,6 +83,50 @@ function demonstrate(path) {
   assert.equal(receipt.received, 2);
   assert.equal(restarted.backlog('forecast').total, 0);
 
+  // A clock-skewed batch is isolated on arrival, then admitted through a
+  // device-scoped calibration credential and claimed by a shift window client.
+  const shiftStart = now + 60_000;
+  restarted.registerSubscription({
+    id: 'shift',
+    label: 'Shift forecast',
+    sites: ['east'],
+    window: { label: 'shift-1', from: shiftStart, to: shiftStart + 60_000 },
+  });
+  const skew = 12_000;
+  const skewedTime = shiftStart + 1000 - skew;
+  const skewedBatch = sample('east-sensor', 'east', 3, skewedTime, east);
+  const isolated = restarted.ingest(skewedBatch);
+  assert.equal(isolated.reason, 'CAPTURE_TIME_OUTSIDE_WINDOW');
+  assert.equal(restarted.windowStatus('shift').undetermined[0].reason, 'AWAITING_CALIBRATION');
+  restarted.registerCalibration({
+    id: 'cal-east-1',
+    device: 'east-sensor',
+    originalFrom: skewedTime - 2000,
+    originalTo: skewedTime + 2000,
+    businessFrom: shiftStart,
+    businessTo: shiftStart + 4000,
+    verifiedFrom: shiftStart + 500,
+    verifiedTo: shiftStart + 2500,
+    operator: 'ops-maya',
+    basis: 'maintenance work order clock-drift trace',
+  });
+  const reviewed = restarted.reviewQuarantine({
+    attemptId: isolated.id,
+    credentialId: 'cal-east-1',
+  });
+  assert.equal(reviewed.outcome, 'accepted');
+  const shiftLease = restarted.lease({ id: 'shift', maximum: 10, ttlMs: 500 });
+  assert.deepEqual(shiftLease.items.map((item) => item.sequence), [3]);
+  assert.equal(shiftLease.payload[0].credentialId, 'cal-east-1');
+  assert.equal(shiftLease.payload[0].originalCapturedAt, skewedTime);
+  const calibration = {
+    isolatedReason: isolated.reason,
+    firstReasonPreserved: restarted.quarantine(isolated.id).firstReason,
+    businessFrom: shiftLease.payload[0].businessFrom,
+    businessTo: shiftLease.payload[0].businessTo,
+    credential: shiftLease.payload[0].credentialId,
+  };
+
   return {
     delayed,
     releasedAfterGap: recovered.released,
@@ -90,6 +134,7 @@ function demonstrate(path) {
     invalidatedLeases: changed.affectedSubscriptions,
     delivered: lease.payload.map(({ device, sequence, digest }) => ({ device, sequence, digest })),
     receipt,
+    calibration,
     state: restarted.status(),
   };
 }

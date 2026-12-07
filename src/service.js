@@ -2,13 +2,15 @@ import { Store } from './storage/store.js';
 import { TrustRegistry } from './trust/registry.js';
 import { Inbox } from './receiving/inbox.js';
 import { Subscriptions } from './distribution/subscriptions.js';
+import { CalibrationAuthority } from './calibration/credentials.js';
 import { fields, instant, integer, identifier, requireCondition, clone } from './protocol/validation.js';
 
 function responsibilities(state) {
   const registry = new TrustRegistry(state);
   const inbox = new Inbox(state, registry);
   const subscriptions = new Subscriptions(state, registry, inbox);
-  return { registry, inbox, subscriptions, state };
+  const calibrations = new CalibrationAuthority(state, registry);
+  return { registry, inbox, subscriptions, calibrations, state };
 }
 
 export class TelemetryLedger {
@@ -117,6 +119,43 @@ export class TelemetryLedger {
     return this.query(({ inbox }) => inbox.quarantine(id));
   }
 
+  registerCalibration(input) {
+    return this.change('register-calibration', input, ({ calibrations }, now) =>
+      calibrations.register(input, now));
+  }
+
+  refineCalibration(input) {
+    return this.change('refine-calibration', input, ({ calibrations }, now) =>
+      calibrations.refine(input, now));
+  }
+
+  supersedeCalibration(input) {
+    return this.change('supersede-calibration', input, ({ calibrations }, now) =>
+      calibrations.supersede(input, now));
+  }
+
+  calibration(id) {
+    return this.query(({ calibrations }) => calibrations.get(id));
+  }
+
+  calibrations(device) {
+    return this.query(({ calibrations }) => calibrations.list(device));
+  }
+
+  reviewQuarantine(input) {
+    return this.change('review-quarantine', input, ({ inbox }, now) =>
+      inbox.reviewQuarantine(input, now));
+  }
+
+  refineCalibratedRecord(input) {
+    return this.change('refine-calibrated-record', input, ({ inbox }, now) =>
+      inbox.refineCalibration(input, now));
+  }
+
+  windowStatus(id) {
+    return this.query(({ subscriptions }) => subscriptions.windowStatus(id));
+  }
+
   subscriptions() {
     return this.query(({ subscriptions }) => subscriptions.list());
   }
@@ -152,6 +191,7 @@ export class TelemetryLedger {
         count: state.audit.length,
         head: state.audit.at(-1)?.hash ?? null,
       },
+      calibrations: Object.keys(state.calibrations).length,
     }));
   }
 

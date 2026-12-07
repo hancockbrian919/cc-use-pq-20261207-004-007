@@ -59,6 +59,31 @@
 
 通过 progress 查询设备连续水位和已知缺段范围；record 按设备和序号读取原记录；attempts 可按 device、outcome、after、limit 查询接收决定；quarantine 按尝试记录标识读取隔离原件。
 
+### 时钟校准凭证与隔离原件补审
+
+当一台设备的时钟被证实发生偏移时，由具备权限的运维登记校准凭证，而不是放宽全站时窗或重新签名旧数据。凭证严格限定到单台设备，并同时保留三组可核实的时间区间：
+
+| 字段 | 含义 |
+|---|---|
+| id、device | 凭证标识及其唯一适用的设备 |
+| originalFrom/originalTo | 设备签名时钟上的原始时间范围 |
+| businessFrom/businessTo | 依据偏差映射得到的业务采集时间范围 |
+| verifiedFrom/verifiedTo | 现场依据能独立核实的时间区间，必须落在业务区间内 |
+| operator、basis、note | 办理人、偏差依据与备注；依据另存 basisDigest |
+
+登记时记录办理历史。后续取得更明确依据时使用 refine-calibration 续办，新区间只能在现有区间内收窄且至少收紧一个边界；需要由独立凭证接续时使用 supersede-calibration 建立取代链，被取代凭证保留历史但不再参与判断。区间不被压缩成单个猜测时刻，也不允许为补齐序列而挑选有利时刻。
+
+受影响的已认证隔离原件通过 review-quarantine 提交补审。补审重新校验未改动的签名原件，并依据适用凭证给出可解释的业务采集时间范围（businessFrom/businessTo）。原签名、首次拒收原因（firstReason）、首次处理时间（firstReceivedAt）和每次补审历史均保留；重复补审已接受的原件是幂等的。补审只受理时间窗类拒收（CAPTURE_TIME_OUTSIDE_WINDOW、READING_TIME_OUTSIDE_WINDOW、KEY_OUT_OF_PERIOD）。身份不符、签名无效、设备撤销、指标策略、序号冲突等独立不合格原因不会因校准而获得许可。业务范围跨越密钥许可边界或与已接受邻批时间不相容时保持待定（held），返回 CALIBRATION_CROSSES_KEY_WINDOW 或 CALIBRATION_ORDER_CONFLICT，直到依据收窄。取得更明确依据后可用 refine-calibrated-record 接续同一记录，旧的时间解释仍可由 calibrationHistory 重现。校准影响范围之外的批次继续走原有安全规则。
+
+校准后记录保留三个时间事实：签名中的原始时刻（originalCapturedAt）、获认可的业务采集时刻或范围（businessCapturedAt 精确时给出，否则为 businessFrom/businessTo 区间）以及校准依据（calibration）。
+
+### 班次订阅与业务采集窗口
+
+订阅登记时可附带固定的 window（label、from、to，半开区间 `[from, to)`），登记为按班次使用数据的预测端。普通订阅不带 window，原有交付行为完全保持兼容。窗口在登记时固定，不能事后改写，以免改变已确认的时间事实归属。
+
+窗口订阅的 lease 只交付整个业务范围都落在窗口内的已释放记录。任何与窗口相交但不被窗口完整包含的记录都是边界障碍（barrier，reason 为 WINDOW_CROSSED）：在归属未明确期间，该班次不能领取障碍之后的数据，已确认的数据不会因早班次补入而重新交付。window-status 查询区分三类位置：eligible（完整落在窗口内且已释放）、undetermined（待校准 AWAITING_CALIBRATION、待补审 AWAITING_REVIEW、待释放 PENDING_RELEASE 或跨界 WINDOW_CROSSED）以及 missing（已知序列跨度内既无接受记录也无隔离原件的确认缺段）。其他设备已明确符合资格的资料仍可继续领取。补审齐备、障碍解除后，预测端可领取自己获准班次中的数据，并在载荷中区分原始时刻、业务采集时刻和校准依据。
+
+
 ### 订阅与领取
 
 订阅登记参数为 id、label、非空 sites 数组。初始游标为 0，可读取授权的已释放历史完整记录。收紧分区范围使用 id、expectedRevision、sites；扩展范围需要登记独立订阅以避免新增分区的历史数据被跳过。停用订阅使用 id、expectedRevision、reason。

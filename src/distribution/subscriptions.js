@@ -1,11 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { digest } from '../protocol/canonical.js';
 import {
-  fields, identifier, integer, text, uniqueIdentifiers, lookup, requireCondition, clone,
+  fields, identifier, integer, text, uniqueIdentifiers, lookup, requireCondition, clone, timestamp,
 } from '../protocol/validation.js';
+import { CalibrationAuthority } from '../calibration/credentials.js';
+import { businessTimeView } from '../calibration/business-time.js';
 
 const MAX_LEASE_MS = 60 * 60 * 1000;
 const MAX_RECORDS_PER_LEASE = 1000;
+
+function validateWindow(window) {
+  fields(window, ['label', 'from', 'to'], [], 'collection window');
+  text(window.label, 'window label');
+  timestamp(window.from, 'window.from');
+  timestamp(window.to, 'window.to');
+  requireCondition(window.from < window.to, 'INVALID_INPUT',
+    'collection window must contain at least one instant');
+  return { label: window.label, from: window.from, to: window.to };
+}
 
 export class Subscriptions {
   constructor(state, registry, inbox) {
@@ -23,7 +35,7 @@ export class Subscriptions {
   }
 
   register(input, now) {
-    fields(input, ['id', 'label', 'sites']);
+    fields(input, ['id', 'label', 'sites'], ['window']);
     const id = identifier(input.id, 'subscription');
     text(input.label, 'label');
     requireCondition(!Object.hasOwn(this.state.subscriptions, id), 'CONFLICT', 'subscription already exists');
@@ -31,6 +43,10 @@ export class Subscriptions {
       id,
       label: input.label,
       sites: this.validateSites(input.sites),
+      // An explicit business collection interval turns the subscription into a
+      // shift client. It is fixed at registration: narrowing it later would
+      // rewrite which already confirmed time facts belong to the shift.
+      window: input.window === undefined ? null : validateWindow(input.window),
       revision: 1,
       active: true,
       createdAt: now,
@@ -140,9 +156,30 @@ export class Subscriptions {
       return this.materialize(active);
     }
     const sites = this.effectiveSites(subscription);
-    const records = this.inbox.releasedAfter(subscription.cursor, sites, input.maximum);
+    let records;
+    let barrier = null;
+    if (subscription.window) {
+      const page = this.inbox.releasedInWindow(
+        subscription.cursor, sites, subscription.window, input.maximum,
+      );
+      records = page.records;
+      // A still-pending crossing record blocks delivery just as a released one
+      // does; the earliest barrier wins regardless of release state.
+      const pending = this.inbox.pendingWindowBarrier(sites, subscription.window);
+      barrier = [page.barrier, pending].filter(Boolean)
+        .sort((a, b) => (a.releaseIndex ?? -1) - (b.releaseIndex ?? -1))[0] ?? null;
+    } else {
+      records = this.inbox.releasedAfter(subscription.cursor, sites, input.maximum);
+    }
     if (!records.length) {
-      return { status: 'empty', id: subscription.id, cursor: subscription.cursor };
+      return {
+        status: 'empty',
+        id: subscription.id,
+        cursor: subscription.cursor,
+        window: subscription.window,
+        items: [],
+        ...(barrier ? { barrier } : {}),
+      };
     }
     const items = records.map((record) => ({
       recordId: record.id,
@@ -151,6 +188,9 @@ export class Subscriptions {
       sequence: record.sequence,
       digest: record.digest,
       releaseIndex: record.releaseIndex,
+      ...businessTimeView(record),
+      originalCapturedAt: record.capturedAt,
+      credentialId: record.calibration?.credentialId ?? null,
     }));
     const end = items.at(-1).releaseIndex;
     const lease = {
@@ -163,6 +203,7 @@ export class Subscriptions {
       expiresAt: now + input.ttlMs,
       status: 'active',
       finishedAt: null,
+      window: subscription.window,
       items,
       manifest: digest(items),
     };
@@ -180,10 +221,19 @@ export class Subscriptions {
       payload.push({
         ...item,
         evidence: record.evidence,
+        calibration: record.calibration ?? null,
         envelope: record.envelope,
       });
     }
     return { ...clone(lease), payload };
+  }
+
+  windowStatus(id) {
+    const subscription = this.find(id);
+    requireCondition(subscription.window, 'INVALID_INPUT',
+      'subscription has no registered business collection window');
+    const authority = new CalibrationAuthority(this.state, this.registry);
+    return this.inbox.windowStatus(subscription, authority);
   }
 
   ack(input, now) {
@@ -252,16 +302,31 @@ export class Subscriptions {
     const subscription = this.find(id);
     const sites = subscription.active ? this.effectiveSites(subscription) : [];
     const counts = {};
+    let barrier = null;
     for (const site of sites) {
       let cursor = subscription.cursor;
       let total = 0;
       while (true) {
-        const page = this.inbox.releasedAfter(cursor, [site], MAX_RECORDS_PER_LEASE);
-        total += page.length;
-        if (page.length === 0) {
-          break;
+        if (subscription.window) {
+          const page = this.inbox.releasedInWindow(
+            cursor, [site], subscription.window, MAX_RECORDS_PER_LEASE,
+          );
+          if (page.barrier) {
+            barrier = page.barrier;
+          }
+          total += page.records.length;
+          if (page.records.length === 0 || page.barrier) {
+            break;
+          }
+          cursor = page.records.at(-1).releaseIndex;
+        } else {
+          const page = this.inbox.releasedAfter(cursor, [site], MAX_RECORDS_PER_LEASE);
+          total += page.length;
+          if (page.length === 0) {
+            break;
+          }
+          cursor = page.at(-1).releaseIndex;
         }
-        cursor = page.at(-1).releaseIndex;
       }
       counts[site] = total;
     }
@@ -269,6 +334,8 @@ export class Subscriptions {
       id: subscription.id,
       cursor: subscription.cursor,
       activeLease: subscription.activeLease,
+      window: subscription.window,
+      ...(barrier ? { barrier } : {}),
       sites: counts,
       total: Object.values(counts).reduce((sum, value) => sum + value, 0),
     };

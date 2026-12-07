@@ -1,5 +1,6 @@
 import { digest } from '../protocol/canonical.js';
 import { requireCondition } from '../protocol/validation.js';
+import { businessRange, rangesOrdered } from '../calibration/business-time.js';
 
 export function initialState() {
   return {
@@ -10,6 +11,7 @@ export function initialState() {
     released: [],
     attempts: [],
     quarantine: {},
+    calibrations: {},
     subscriptions: {},
     leases: {},
     nextAttempt: 1,
@@ -62,6 +64,37 @@ function verifyTrust(state) {
   }
 }
 
+function verifyCalibrations(state) {
+  for (const [id, credential] of Object.entries(state.calibrations)) {
+    integrity(credential.id === id && Object.hasOwn(state.devices, credential.device),
+      'calibration identity mismatch');
+    integrity(
+      credential.originalFrom <= credential.originalTo
+        && credential.businessFrom <= credential.businessTo
+        && credential.verifiedFrom <= credential.verifiedTo,
+      'calibration interval mismatch',
+    );
+    integrity(
+      credential.verifiedFrom >= credential.businessFrom
+        && credential.verifiedTo <= credential.businessTo,
+      'calibration verified interval mismatch',
+    );
+    integrity(Array.isArray(credential.history) && credential.history.length >= 1
+      && credential.history[0].action === 'registered', 'calibration history mismatch');
+    integrity(credential.basisDigest === digest({ basis: credential.basis, note: credential.note }),
+      'calibration basis digest mismatch');
+    integrity(credential.site === state.devices[credential.device].site,
+      'calibration site mismatch');
+    if (credential.status === 'superseded') {
+      const replacement = state.calibrations[credential.supersededBy];
+      integrity(replacement && replacement.device === credential.device, 'calibration chain mismatch');
+    } else {
+      integrity(credential.status === 'active' && credential.supersededBy === null,
+        'calibration status mismatch');
+    }
+  }
+}
+
 function verifyInbox(state) {
   const ids = new Set();
   const indexes = new Set();
@@ -72,7 +105,7 @@ function verifyInbox(state) {
     const records = Object.values(stream.records).sort((a, b) => a.sequence - b.sequence);
     let through = 0;
     let pending = 0;
-    let previousCapture = null;
+    let previousRange = null;
     for (const record of records) {
       integrity(record.id > 0 && !ids.has(record.id), 'duplicate record identity');
       ids.add(record.id);
@@ -80,8 +113,39 @@ function verifyInbox(state) {
       integrity(record.device === id && record.site === state.devices[id].site, 'record ownership mismatch');
       integrity(stream.records[record.sequence] === record, 'record sequence mismatch');
       integrity(record.digest === digest(record.envelope), 'record digest mismatch');
-      integrity(previousCapture === null || previousCapture <= record.capturedAt, 'capture order mismatch');
-      previousCapture = record.capturedAt;
+      const [businessFrom, businessTo] = businessRange(record);
+      integrity(businessFrom <= businessTo, 'record business time mismatch');
+      integrity(previousRange === null
+        || rangesOrdered(previousRange[0], previousRange[1], businessFrom, businessTo),
+      'capture order mismatch');
+      previousRange = [businessFrom, businessTo];
+      if (record.calibration) {
+        const credential = state.calibrations[record.calibration.credentialId];
+        integrity(credential && credential.device === id, 'calibration reference mismatch');
+        integrity(Array.isArray(record.calibrationHistory) && record.calibrationHistory.length >= 1
+          && record.calibrationHistory.at(-1).credentialId === record.calibration.credentialId
+          && record.calibrationHistory.at(-1).businessFrom === record.calibration.businessFrom
+          && record.calibrationHistory.at(-1).businessTo === record.calibration.businessTo,
+        'calibration history mismatch');
+        integrity(record.businessFrom === record.calibration.businessFrom
+          && record.businessTo === record.calibration.businessTo, 'calibrated business range mismatch');
+        // The stored business range must be exactly what the cited credential
+        // maps the signed capture time to; a hand-edited bound cannot survive.
+        const mappedLow = record.capturedAt + credential.businessFrom - credential.originalFrom;
+        const mappedHigh = record.capturedAt + credential.businessTo - credential.originalTo;
+        integrity(record.businessFrom === Math.min(mappedLow, mappedHigh)
+          && record.businessTo === Math.max(mappedLow, mappedHigh),
+        'calibrated business range does not match credential mapping');
+        integrity(record.capturedAt >= credential.originalFrom
+          && record.capturedAt <= credential.originalTo,
+        'calibrated record outside credential original range');
+        const quarantined = state.quarantine[record.calibration.originalAttemptId];
+        integrity(quarantined && digest(quarantined.envelope) === record.digest,
+          'calibrated record original evidence mismatch');
+      } else {
+        integrity(record.businessFrom === undefined && record.businessTo === undefined,
+          'business time found without calibration evidence');
+      }
       if (record.status === 'released') {
         through++;
         integrity(record.sequence === through, 'released stream is not contiguous');
@@ -115,12 +179,32 @@ function verifyInbox(state) {
       const item = state.quarantine[attempt.id];
       integrity(item && item.attemptId === attempt.id && digest(item.envelope) === attempt.summary.digest,
         'quarantine reference mismatch');
+      integrity(item.firstReason === item.reason && item.firstAttemptId === attempt.id
+        && Number.isSafeInteger(item.firstReceivedAt), 'quarantine first-decision mismatch');
     }
   }
   integrity(attemptId === state.nextAttempt, 'attempt counter mismatch');
   for (const key of Object.keys(state.quarantine)) {
+    const item = state.quarantine[key];
     const attempt = state.attempts[Number(key) - 1];
     integrity(attempt?.quarantined, 'orphaned quarantine record');
+    integrity(Array.isArray(item.reviews), 'quarantine review history mismatch');
+    for (const review of item.reviews) {
+      const reviewAttempt = state.attempts[review.attemptId - 1];
+      integrity(reviewAttempt && reviewAttempt.summary.device === item.envelope.body.device
+        && reviewAttempt.summary.sequence === item.envelope.body.sequence
+        && reviewAttempt.review !== undefined, 'quarantine review attempt mismatch');
+      if (review.outcome === 'accepted') {
+        const stream = state.streams[item.envelope.body.device];
+        const record = stream?.records[item.envelope.body.sequence];
+        integrity(record?.id === review.recordId && record.calibration
+          && record.calibration.originalAttemptId === item.attemptId,
+        'accepted quarantine review mismatch');
+      }
+      if (review.credentialId !== null) {
+        integrity(state.calibrations[review.credentialId], 'review credential mismatch');
+      }
+    }
   }
 }
 
@@ -128,6 +212,10 @@ function verifyDelivery(state) {
   for (const [key, subscription] of Object.entries(state.subscriptions)) {
     integrity(subscription.id === key && subscription.sites.every((id) => Object.hasOwn(state.sites, id)),
       'subscription identity mismatch');
+    integrity(subscription.window === null
+      || (subscription.window.from < subscription.window.to
+        && typeof subscription.window.label === 'string'),
+    'subscription window mismatch');
     let cursor = 0;
     for (const receipt of subscription.receipts) {
       const lease = state.leases[receipt.leaseId];
@@ -146,6 +234,8 @@ function verifyDelivery(state) {
   for (const [key, lease] of Object.entries(state.leases)) {
     const subscription = state.subscriptions[lease.subscription];
     integrity(lease.id === key && subscription, 'lease identity mismatch');
+    integrity(JSON.stringify(lease.window ?? null) === JSON.stringify(subscription.window),
+      'lease window mismatch');
     integrity(lease.through > lease.from && lease.items.length > 0 && lease.manifest === digest(lease.items),
       'lease manifest mismatch');
     let previous = lease.from;
@@ -154,6 +244,11 @@ function verifyDelivery(state) {
       integrity(record && record.id === item.recordId && record.site === item.site
         && record.digest === item.digest && record.releaseIndex === item.releaseIndex
         && record.status === 'released', 'lease record mismatch');
+      const [businessFrom, businessTo] = businessRange(record);
+      integrity(item.businessFrom === businessFrom && item.businessTo === businessTo
+        && item.originalCapturedAt === record.capturedAt
+        && item.credentialId === (record.calibration?.credentialId ?? null),
+      'lease item business time mismatch');
       integrity(item.releaseIndex > previous, 'lease order mismatch');
       previous = item.releaseIndex;
     }
@@ -171,6 +266,7 @@ function verifyDelivery(state) {
 export function verifyState(state) {
   integrity(state && state.version === 1, 'unsupported state format');
   verifyTrust(state);
+  verifyCalibrations(state);
   verifyInbox(state);
   verifyDelivery(state);
   verifyAudit(state);
